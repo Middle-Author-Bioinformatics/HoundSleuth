@@ -4,6 +4,8 @@ import os
 import logging
 import subprocess
 import atexit
+import fcntl
+from mab_usage import UsageJob
 import sys
 from datetime import datetime
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError
@@ -16,20 +18,15 @@ RUN_LOG = '/home/ark/MAB/houndsleuth/houndsleuth_run.log'
 # Initialize logging
 logging.basicConfig(filename=RUN_LOG, level=logging.INFO, format='%(asctime)s %(message)s')
 
-# Ensure lock file is removed on exit
-def cleanup():
-    if os.path.exists(LOCK_FILE):
-        os.remove(LOCK_FILE)
-
-# Check for existing lock file
-if os.path.exists(LOCK_FILE):
-    msg = "Another instance is already running. Exiting."
-    print(msg)
-    logging.info(msg)
+# Keep the lock inode in place; the kernel releases the lock on process exit.
+lock_handle = open(LOCK_FILE, 'a+')
+try:
+    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    lock_handle.close()
+    logging.info("Another instance is already running. Exiting.")
     sys.exit(0)
-else:
-    open(LOCK_FILE, 'w').close()
-    atexit.register(cleanup)
+atexit.register(lock_handle.close)
 
 # S3 bucket name
 BUCKET_NAME = 'breseqbucket'
@@ -115,33 +112,34 @@ def download_folder(bucket_name, folder_name, local_dir):
                 print(f"Downloaded {key} to {local_path}")
     except Exception as e:
         logging.error(f"Error downloading folder {folder_name}: {e}")
+        raise
 
 def process_folder(folder_name):
     local_dir = f"/home/ark/MAB/houndsleuth/{folder_name}"
-    print(f"Processing folder: {folder_name}")
-    logging.info(f"Starting processing for folder: {folder_name}")
-    download_folder(BUCKET_NAME, folder_name, local_dir)
+    tool = "HoundSleuth/" + folder_name.split("-", 1)[0]
+    with UsageJob(tool, folder_name, f"s3://{BUCKET_NAME}",
+                  log_path=f"/home/ark/MAB/houndsleuth/{folder_name}.log") as usage:
+        try:
+            logging.info("Starting processing for folder: %s", folder_name)
+            download_folder(BUCKET_NAME, folder_name, local_dir)
+            for prefix, script_path in PREFIX_SCRIPT_MAP.items():
+                if folder_name.startswith(prefix):
+                    subprocess.run([script_path, folder_name], check=True)
+                    logging.info("Processed folder %s using %s", folder_name, script_path)
+                    return
+            raise RuntimeError(f"No matching script found for {folder_name}")
+        except Exception as exc:
+            usage.fail(str(exc))
+            logging.exception("Error processing folder %s", folder_name)
 
-    for prefix, script_path in PREFIX_SCRIPT_MAP.items():
-        if folder_name.startswith(prefix):
-            try:
-                subprocess.run([script_path, folder_name], check=True)
-                print(f"Successfully processed folder {folder_name} using {script_path}.")
-                logging.info(f"Processed folder {folder_name} using {script_path}.")
-                return
-            except subprocess.CalledProcessError as e:
-                logging.error(f"Error running {script_path} on folder {folder_name}: {e}")
-                return
-
-    logging.warning(f"No matching script found for folder {folder_name}.")
 
 def main():
     logging.info("--- New run triggered ---")
     new_folders = find_new_folders()
     if new_folders:
-        log_processed_folders(new_folders)
         logging.info(f"Queued {len(new_folders)} folders for processing.")
         for folder in new_folders:
+            log_processed_folders([folder])
             process_folder(folder)
     else:
         logging.info("No new folders to process.")
